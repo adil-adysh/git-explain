@@ -1,0 +1,103 @@
+name: Cleanup old artifacts
+
+on:
+  schedule:
+    - cron: '37 3 * * *'
+  workflow_dispatch:
+    inputs:
+      max_age_days:
+        description: 'Delete artifacts older than this many days'
+        type: string
+        default: '3'
+      keep_per_name:
+        description: 'Keep at most this many newest artifacts per artifact name'
+        type: string
+        default: '1'
+      dry_run:
+        description: 'Log matching artifacts without deleting them'
+        type: boolean
+        default: false
+
+permissions:
+  actions: write
+
+concurrency:
+  group: cleanup-artifacts-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    name: Prune expired and superseded artifacts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      MAX_AGE_DAYS: ${{ inputs.max_age_days || '3' }}
+      KEEP_PER_NAME: ${{ inputs.keep_per_name || '1' }}
+      DRY_RUN: ${{ inputs.dry_run || 'false' }}
+    steps:
+      - name: Prune old GitHub Actions artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import datetime as dt
+          import json
+          import os
+          import subprocess
+
+          repo = os.environ["REPO"]
+          max_age_days = max(0, int(os.environ["MAX_AGE_DAYS"]))
+          keep_per_name = max(0, int(os.environ["KEEP_PER_NAME"]))
+          dry_run = os.environ["DRY_RUN"].lower() == "true"
+
+          now = dt.datetime.now(dt.timezone.utc)
+          cutoff = now - dt.timedelta(days=max_age_days)
+
+          raw = subprocess.check_output(
+              ["gh", "api", "--paginate", "--slurp", f"repos/{repo}/actions/artifacts?per_page=100"],
+              text=True,
+          )
+          pages = json.loads(raw)
+          artifacts = [
+              item
+              for page in pages
+              for item in page.get("artifacts", [])
+              if not item.get("expired", False)
+          ]
+
+          by_name: dict[str, list[dict]] = {}
+          for item in artifacts:
+              by_name.setdefault(item["name"], []).append(item)
+
+          to_delete: list[dict] = []
+          kept_bytes = 0
+          for name, items in sorted(by_name.items()):
+              items.sort(key=lambda i: i["created_at"], reverse=True)
+              for idx, item in enumerate(items):
+                  created = dt.datetime.fromisoformat(item["created_at"].replace("Z", "+00:00"))
+                  if idx >= keep_per_name or created < cutoff:
+                      to_delete.append(item)
+                  else:
+                      kept_bytes += int(item["size_in_bytes"])
+
+          deleted_bytes = 0
+          for item in to_delete:
+              size = int(item["size_in_bytes"])
+              action = "WOULD DELETE" if dry_run else "DELETING"
+              print(f"{action}: id={item['id']} name={item['name']} created={item['created_at']} size={size / (1024 * 1024):.2f} MiB")
+              if not dry_run:
+                  subprocess.check_call(
+                      ["gh", "api", "--method", "DELETE", f"repos/{repo}/actions/artifacts/{item['id']}"],
+                      stdout=subprocess.DEVNULL,
+                  )
+              deleted_bytes += size
+
+          print(
+              f"Summary for {repo}: matched={len(to_delete)} "
+              f"reclaimed={deleted_bytes / (1024 * 1024):.2f} MiB "
+              f"remaining={kept_bytes / (1024 * 1024):.2f} MiB "
+              f"(dry_run={dry_run})"
+          )
+          PY
